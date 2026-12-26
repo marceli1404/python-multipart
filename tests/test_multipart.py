@@ -21,6 +21,7 @@ from python_multipart.exceptions import (
     QuerystringParseError,
 )
 from python_multipart.multipart import (
+    DEFAULT_MAX_PARTS,
     END,
     FIELD_DATA,
     BaseParser,
@@ -1164,6 +1165,112 @@ def test_multipart_field_limits_accept_exact_boundaries_and_do_not_limit_files()
 def test_invalid_multipart_field_limit() -> None:
     with pytest.raises(ValueError, match="MAX_FIELD_SIZE must be a non-negative number"):
         FormParser("multipart/form-data", None, None, boundary=b"b", config={"MAX_FIELD_SIZE": -1})
+
+
+def test_multipart_part_limit_counts_file_parts() -> None:
+    # MAX_FIELDS deliberately does not count file parts, so without a part
+    # limit an attacker can evade it by adding a filename to every part and
+    # force unbounded Field/File (and temporary file) allocation from a body
+    # of tiny parts. MAX_PARTS counts every part, before it is allocated.
+    files: list[File] = []
+    parser = FormParser(
+        "multipart/form-data", None, files.append, boundary=b"b", config={"MAX_FIELDS": 1, "MAX_PARTS": 2}
+    )
+    body = (
+        b'--b\r\nContent-Disposition: form-data; name="a"; filename="a.txt"\r\n\r\n1\r\n'
+        b'--b\r\nContent-Disposition: form-data; name="b"; filename="b.txt"\r\n\r\n2\r\n'
+        b'--b\r\nContent-Disposition: form-data; name="c"; filename="c.txt"\r\n\r\n3\r\n'
+        b"--b--\r\n"
+    )
+    with pytest.raises(MultipartParseError, match="Maximum part count exceeded"):
+        parser.write(body)
+    # The two allowed parts completed; the excess part was never begun, so
+    # no File was created for it.
+    assert len(files) == 2
+    for f in files:
+        f.close()
+
+
+def test_multipart_part_limit_accepts_exact_boundary() -> None:
+    fields: list[Field] = []
+    parser = FormParser("multipart/form-data", fields.append, None, boundary=b"b", config={"MAX_PARTS": 2})
+    parser.write(
+        b'--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n'
+        b'--b\r\nContent-Disposition: form-data; name="b"\r\n\r\n2\r\n'
+        b"--b--\r\n"
+    )
+    parser.finalize()
+    assert [(field.field_name, field.value) for field in fields] == [(b"a", b"1"), (b"b", b"2")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Second part reached through the fast part-data boundary scan.
+        b"--b\r\nX: 1\r\n\r\n1\r\n--b\r\nX: 2\r\n\r\n2\r\n--b--\r\n",
+        # First part reached through the preamble.
+        b"preamble\r\n--b\r\nX: 1\r\n\r\n1\r\n--b\r\nX: 2\r\n\r\n2\r\n--b--\r\n",
+        # Transport padding after both boundaries.
+        b"--b \t\r\nX: 1\r\n\r\n1\r\n--b \t\r\nX: 2\r\n\r\n2\r\n--b--\r\n",
+        # Header-only first part: the delimiter follows the blank line.
+        b"--b\r\nX: 1\r\n\r\n--b\r\nX: 2\r\n\r\n2\r\n--b--\r\n",
+    ],
+)
+def test_multipart_parser_max_parts_on_every_entry_path(body: bytes) -> None:
+    # Byte-by-byte writes additionally drive the slow boundary-matching
+    # states, so no entry path can start an excess part.
+    for chunks in ([body], [body[i : i + 1] for i in range(len(body))]):
+        begins: list[str] = []
+        parser = MultipartParser(b"b", {"on_part_begin": lambda: begins.append("begin")}, max_parts=1)
+        with pytest.raises(MultipartParseError, match="Maximum part count exceeded"):
+            for chunk in chunks:
+                parser.write(chunk)
+        assert begins == ["begin"]
+
+
+def test_multipart_parser_max_parts_zero_and_empty_message() -> None:
+    begins: list[str] = []
+    parser = MultipartParser(b"b", {"on_part_begin": lambda: begins.append("begin")}, max_parts=0)
+    parser.write(b"--b--\r\n")
+    parser.finalize()
+    assert begins == []
+
+    parser = MultipartParser(b"b", {"on_part_begin": lambda: begins.append("begin")}, max_parts=0)
+    with pytest.raises(MultipartParseError, match="Maximum part count exceeded"):
+        parser.write(b"--b\r\nX: 1\r\n\r\n1\r\n--b--\r\n")
+    assert begins == []
+
+
+def test_multipart_parser_default_max_parts() -> None:
+    assert DEFAULT_MAX_PARTS == 1000
+    assert MultipartParser(b"b").max_parts == DEFAULT_MAX_PARTS
+    assert FormParser.DEFAULT_CONFIG["MAX_PARTS"] == DEFAULT_MAX_PARTS
+
+    begins: list[str] = []
+    parser = MultipartParser(b"b", {"on_part_begin": lambda: begins.append("begin")})
+    with pytest.raises(MultipartParseError, match="Maximum part count exceeded"):
+        parser.write(b"--b\r\n\r\n" * (DEFAULT_MAX_PARTS + 1) + b"--b--\r\n")
+    assert len(begins) == DEFAULT_MAX_PARTS
+
+
+def test_multipart_parser_max_parts_can_be_disabled() -> None:
+    begins: list[str] = []
+    parser = MultipartParser(b"b", {"on_part_begin": lambda: begins.append("begin")}, max_parts=float("inf"))
+    parser.write(b"--b\r\n\r\n" * 3 + b"--b--\r\n")
+    parser.finalize()
+    assert len(begins) == 3
+
+
+@pytest.mark.parametrize("max_parts", [-1, float("nan"), "2"])
+def test_multipart_parser_invalid_max_parts(max_parts: object) -> None:
+    with pytest.raises(ValueError, match="max_parts must be a non-negative number"):
+        MultipartParser(b"b", max_parts=max_parts)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("max_parts", [-1, float("nan")])
+def test_invalid_multipart_part_limit(max_parts: float) -> None:
+    with pytest.raises(ValueError, match="MAX_PARTS must be a non-negative number"):
+        FormParser("multipart/form-data", None, None, boundary=b"b", config={"MAX_PARTS": max_parts})
 
 
 @parametrize_class

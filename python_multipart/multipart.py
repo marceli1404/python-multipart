@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         MAX_FIELD_SIZE: int | float
         MAX_HEADER_COUNT: int
         MAX_HEADER_SIZE: int
+        MAX_PARTS: int | float
 
     CallbackName: TypeAlias = Literal[
         "start",
@@ -182,6 +183,18 @@ DEFAULT_MAX_HEADER_COUNT = 8
 
 DEFAULT_MAX_HEADER_SIZE = 4096 + 128
 """Default maximum size of a single multipart header line, including syntax overhead."""
+
+DEFAULT_MAX_PARTS = 1000
+"""Default maximum number of parts allowed in a multipart message.
+
+Structural count limits (headers per part, boundary length) are finite by
+default in this parser, while size limits are left to the operator. The part
+count follows the structural rule: every part allocates parser state and, in
+``FormParser``, a ``Field`` or ``File`` (potentially a temporary file), so an
+unbounded count lets a small body of tiny or empty parts amplify into large
+numbers of objects, callbacks, and files. 1000 matches the form-part limits
+used by Werkzeug and Django. Pass ``float("inf")`` to opt out.
+"""
 
 MAX_BOUNDARY_LENGTH = 256
 """Maximum allowed length of a multipart boundary.
@@ -1069,6 +1082,9 @@ class MultipartParser(BaseParser):
         max_size: The maximum size of body to parse.  Defaults to infinity - i.e. unbounded.
         max_header_count: The maximum number of headers allowed per part.
         max_header_size: The maximum size of a single header line (excluding the trailing CRLF).
+        max_parts: The maximum number of parts allowed in the message, counting
+            file and non-file parts alike. Defaults to 1000; pass
+            ``float("inf")`` for no limit.
     """  # noqa: E501
 
     def __init__(
@@ -1079,6 +1095,7 @@ class MultipartParser(BaseParser):
         *,
         max_header_count: int = DEFAULT_MAX_HEADER_COUNT,
         max_header_size: int = DEFAULT_MAX_HEADER_SIZE,
+        max_parts: int | float = DEFAULT_MAX_PARTS,
     ) -> None:
         # Initialize parser state.
         super().__init__()
@@ -1097,6 +1114,11 @@ class MultipartParser(BaseParser):
 
         self.max_header_size = max_header_size
         self._current_header_size = 0
+
+        if not isinstance(max_parts, Number) or not max_parts >= 0:
+            raise ValueError("max_parts must be a non-negative number, not %r" % max_parts)
+        self.max_parts: int | float = max_parts
+        self._current_part_count = 0
 
         # Setup marks.  These are used to track the state of data received.
         self.marks: dict[str, int] = {}
@@ -1160,6 +1182,7 @@ class MultipartParser(BaseParser):
         flags = self.flags
         current_header_count = self._current_header_count
         current_header_size = self._current_header_size
+        current_part_count = self._current_part_count
 
         # Our index defaults to 0.
         i = 0
@@ -1169,6 +1192,21 @@ class MultipartParser(BaseParser):
             current_header_size += amount
             if current_header_size > self.max_header_size:
                 raise MultipartParseError("Maximum header size exceeded", offset=i)
+
+        def begin_part() -> None:
+            # Every state that starts a part funnels through here, so the
+            # part-count limit cannot be bypassed by reaching a part through
+            # the preamble, transport padding, a header-only part, or a
+            # boundary split across writes. The limit is checked before the
+            # callback, so an excess part allocates no Field/File and its
+            # headers and data are never processed.
+            nonlocal current_part_count, current_header_count, current_header_size
+            current_part_count += 1
+            if current_part_count > self.max_parts:
+                raise MultipartParseError("Maximum part count exceeded", offset=i)
+            current_header_count = 0
+            current_header_size = 0
+            self.callback("part_begin")
 
         # Helper function that makes calling a callback with data easier. The
         # 'remaining' parameter will callback from the marked value until the
@@ -1272,10 +1310,8 @@ class MultipartParser(BaseParser):
                     # The index is now used for indexing into our boundary.
                     index = 0
 
-                    # Callback for the start of a part.
-                    self.callback("part_begin")
-                    current_header_count = 0
-                    current_header_size = 0
+                    # Start of a part (enforces max_parts, then callbacks).
+                    begin_part()
 
                     # Move to the next character and state.
                     state = HEADER_FIELD_START
@@ -1338,9 +1374,7 @@ class MultipartParser(BaseParser):
                         i -= 1
                 elif index == boundary_length + 1:
                     if c == LF:
-                        self.callback("part_begin")
-                        current_header_count = 0
-                        current_header_size = 0
+                        begin_part()
                         index = 0
                         state = HEADER_FIELD_START
                     else:
@@ -1549,9 +1583,7 @@ class MultipartParser(BaseParser):
                     if flags & FLAG_PART_BOUNDARY and c == LF:
                         flags = 0
                         self.callback("part_end")
-                        self.callback("part_begin")
-                        current_header_count = 0
-                        current_header_size = 0
+                        begin_part()
                         index = 0
                         state = HEADER_FIELD_START
                     elif flags & FLAG_LAST_BOUNDARY and c == HYPHEN:
@@ -1586,9 +1618,7 @@ class MultipartParser(BaseParser):
                         if data.startswith(b"\r\n", after, length):
                             data_callback("part_data", i0)
                             self.callback("part_end")
-                            self.callback("part_begin")
-                            current_header_count = 0
-                            current_header_size = 0
+                            begin_part()
                             state = HEADER_FIELD_START
                             i = after + 2
                             continue
@@ -1669,9 +1699,7 @@ class MultipartParser(BaseParser):
                             # Callback indicating that we've reached the end of
                             # a part, and are starting a new one.
                             self.callback("part_end")
-                            self.callback("part_begin")
-                            current_header_count = 0
-                            current_header_size = 0
+                            begin_part()
 
                             # Move to parsing new headers.
                             index = 0
@@ -1729,9 +1757,7 @@ class MultipartParser(BaseParser):
                     if flags & FLAG_PART_BOUNDARY:
                         flags &= ~FLAG_PART_BOUNDARY
                         self.callback("part_end")
-                    self.callback("part_begin")
-                    current_header_count = 0
-                    current_header_size = 0
+                    begin_part()
                     index = 0
                     state = HEADER_FIELD_START
                     i += 1
@@ -1784,6 +1810,7 @@ class MultipartParser(BaseParser):
         self.flags = flags
         self._current_header_count = current_header_count
         self._current_header_size = current_header_size
+        self._current_part_count = current_part_count
 
         # Return our data length to indicate no errors, and that we processed
         # all of it.
@@ -1838,6 +1865,7 @@ class FormParser:
         "MAX_FIELD_SIZE": float("inf"),
         "MAX_HEADER_COUNT": DEFAULT_MAX_HEADER_COUNT,
         "MAX_HEADER_SIZE": DEFAULT_MAX_HEADER_SIZE,
+        "MAX_PARTS": DEFAULT_MAX_PARTS,
         "MAX_MEMORY_FILE_SIZE": 1 * 1024 * 1024,
         "UPLOAD_DIR": None,
         "UPLOAD_DELETE_TMP": True,
@@ -1876,7 +1904,8 @@ class FormParser:
 
         max_fields = self.config["MAX_FIELDS"]
         max_field_size = self.config["MAX_FIELD_SIZE"]
-        for key, limit in (("MAX_FIELDS", max_fields), ("MAX_FIELD_SIZE", max_field_size)):
+        max_parts = self.config["MAX_PARTS"]
+        for key, limit in (("MAX_FIELDS", max_fields), ("MAX_FIELD_SIZE", max_field_size), ("MAX_PARTS", max_parts)):
             if not isinstance(limit, (int, float)) or not limit >= 0:
                 raise ValueError(f"{key} must be a non-negative number, not {limit!r}")
 
@@ -2106,6 +2135,7 @@ class FormParser:
                 max_size=self.config["MAX_BODY_SIZE"],
                 max_header_count=self.config["MAX_HEADER_COUNT"],
                 max_header_size=self.config["MAX_HEADER_SIZE"],
+                max_parts=self.config["MAX_PARTS"],
             )
 
         else:

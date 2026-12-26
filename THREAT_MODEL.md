@@ -18,6 +18,7 @@
 
 - Malformed input raises `FormParserError` or one of its subclasses.
 - `MAX_HEADER_COUNT`, `MAX_HEADER_SIZE`, and `MAX_BODY_SIZE` are enforced.
+- A multipart message has at most `MAX_PARTS` parts (1000 by default, counting file and non-file parts alike), enforced before the excess part is allocated or its headers are processed. Set `MAX_PARTS` to `float("inf")` to opt out.
 - `FormParser` enforces `MAX_FIELDS` and `MAX_FIELD_SIZE` on non-file fields for URL-encoded and multipart forms.
 - CPU use stays proportional to the size of the input.
 - Uploaded files stay inside `UPLOAD_DIR`.
@@ -37,7 +38,7 @@ Report these as public issues if you think they are bugs.
 |---|---|
 | Another parser reads the same request differently (parser differentials) | A difference in parsed output alone does not establish security impact: the attacker controls the whole body and affects only their own request. Specification departures are fixed as normal bugs unless they cause one of the impacts listed above |
 | An exception other than `FormParserError` on malformed input | It fails that one request, and it is fixed as a normal bug |
-| Memory use from a large body or many fields when limits are not set | `MAX_BODY_SIZE`, `MAX_FIELDS`, and `MAX_FIELD_SIZE` default to unlimited, so you set the limits here or in your server |
+| Memory use from a large body or many fields when limits are not set | `MAX_BODY_SIZE`, `MAX_FIELDS`, and `MAX_FIELD_SIZE` default to unlimited, so you set the limits here or in your server. The number of multipart parts is bounded by default (`MAX_PARTS`), because each part allocates a field or file object |
 | Malicious content in fields, filenames, or file bodies | The library returns what the client sent, and validating it is your job |
 | A part's `Content-Transfer-Encoding` decoded wrongly or not at all | [RFC 7578 §4.7](https://www.rfc-editor.org/rfc/rfc7578#section-4.7) deprecates it for `multipart/form-data`, and browsers do not send it. A value that is not decoded holds the bytes the client sent |
 
